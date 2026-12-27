@@ -21,7 +21,10 @@ game's exe (x32 for a 32-bit game). Do not do this in games with anti-cheat.
 
 Older programs show frames with the "blt" method. With Venera's own Direct3D 11, each of those frames is read back by the CPU
 and uploaded again: about 1.5 GB/s over PCIe in Superposition, and 5 ms per frame. DXVK shows frames through Vulkan and
-avoids it. Programs that use the newer "flip" method are not affected.
+avoids it.
+
+Games that use the newer "flip" method can gain too: The Witcher 3 went from 115 to 154 fps. The cause there is not known yet;
+the GPU was 77% busy before and 91% after.
 
 Moving the shared images to video memory does not help: the CPU still reads them, which is far slower from there.
 

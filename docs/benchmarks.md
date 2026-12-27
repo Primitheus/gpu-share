@@ -30,7 +30,15 @@ Superposition 1.1, Direct3D 11, 1080p Extreme, average of 2 runs. Linux runs the
 | Guest, Venera's Direct3D 11 | 26.8 | 43.4 | 78% |
 | Guest, standard DXVK 3.2.1 | 34.8 | 50.5 | 91% |
 
-The gain comes from how frames are shown; see [Windows VM](windows-vm.md#use-standard-dxvk-for-direct3d-11).
+The Witcher 3 1.31, Direct3D 11, 1440p, one saved outdoor view without HairWorks, 15 s per run. DXVK row: 4 runs, others 2.
+
+| Setup | 1% low fps | Average fps | Of Linux |
+|---|---|---|---|
+| Linux | 135 | 184.6 | 100% |
+| Guest, Venera's Direct3D 11 | 89 | 115.5 | 63% |
+| Guest, standard DXVK 3.2.1 | 109 | 154.1 | 83% |
+
+See [Windows VM](windows-vm.md#use-standard-dxvk-for-direct3d-11) for why DXVK helps.
 
 Synthetic tests, ms per frame, median of 3 runs:
 

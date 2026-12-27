@@ -48,3 +48,9 @@ bench/vm/run.sh "$PWD/virglrenderer-next/build-budget" /usr/lib/libvulkan_virtio
 
 [MIT](LICENSE). The files in `patches/` modify virglrenderer, which is also MIT (Copyright 2020-2021 Google LLC for the
 files changed). QEMU, Venera and the other tools used are not included and have their own licenses.
+
+## Support
+
+Consider Contributing by running Benchmark tests and I welcome PRs.
+
+[Support Me on Ko-fi](https://ko-fi.com/primitheus)

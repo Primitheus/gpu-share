@@ -43,3 +43,8 @@ bench/vm/run.sh "$PWD/virglrenderer-next/build-budget" /usr/lib/libvulkan_virtio
 - [Windows VM](docs/windows-vm.md): how the guest is set up
 - [Benchmarks](docs/benchmarks.md)
 - [Known issues](docs/known-issues.md)
+
+## License
+
+[MIT](LICENSE). The files in `patches/` modify virglrenderer, which is also MIT (Copyright 2020-2021 Google LLC for the
+files changed). QEMU, Venera and the other tools used are not included and have their own licenses.

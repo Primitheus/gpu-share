@@ -31,4 +31,4 @@ Measured before patches 0002 to 0004 and with Resizable BAR off, so not comparab
 | Direct3D 11, 10,000 draws with a buffer update each | 7.5 to 14.6 ms (3 runs) |
 
 Superposition, 1080p Medium: 122.2 fps average on Linux (OpenGL). The guest reached 101.9 fps in Direct3D 11, but that
-result is not valid because its shadows are drawn wrong.
+result is not valid because of an NVIDIA driver bug at that preset ([known issues](known-issues.md)).

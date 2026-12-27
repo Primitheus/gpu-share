@@ -5,8 +5,8 @@ No passthrough and no second GPU.
 
 Guest Vulkan (or Direct3D through DXVK) → Venus over virtio-gpu → patched virglrenderer → NVIDIA's Vulkan driver.
 
-**Status:** experimental. A Windows 11 guest runs its desktop on the shared GPU. Direct3D 11 shadows are still drawn
-wrong in one benchmark; see [known issues](docs/known-issues.md).
+**Status:** experimental. A Windows 11 guest runs its desktop on the shared GPU. Games are not tested yet;
+see [known issues](docs/known-issues.md).
 
 ## Performance on an RTX 3070
 

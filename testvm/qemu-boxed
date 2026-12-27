@@ -39,7 +39,8 @@ ok = re.compile('(' + re.escape(H) + r'/\.config/libvirt/qemu/lib/(?:domain-\d+-
 for d in sorted({m for a in args for m in ok.findall(a)}):
     b += ['--bind', d, d]
 env = {'HOME': '/home/box', 'PATH': '/usr/bin', 'LC_ALL': 'C', 'LD_LIBRARY_PATH': V + '/src',
-       'RENDER_SERVER_EXEC_PATH': V + '/server/virgl_render_server'}
+       'RENDER_SERVER_EXEC_PATH': V + '/server/virgl_render_server',
+       '__GL_SHADER_DISK_CACHE_PATH': '/home/box'}      # without this NVIDIA saves nothing here
 for k in env:
     b += ['--setenv', k, env[k]]
 os.execv(b[0], b + ['--', Q + '/bin/qemu-system-x86_64'] + args)

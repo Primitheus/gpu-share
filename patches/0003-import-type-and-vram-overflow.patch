@@ -1,0 +1,216 @@
+diff --git a/src/venus/vkr_context.h b/src/venus/vkr_context.h
+index 4c0d265..64a3518 100644
+--- a/src/venus/vkr_context.h
++++ b/src/venus/vkr_context.h
+@@ -171,10 +171,13 @@ vkr_context_get_resource(struct vkr_context *ctx, uint32_t res_id)
+ }
+ 
+ static inline void
+-vkr_context_set_fatal(struct vkr_context *ctx)
++vkr_context_set_fatal_at(struct vkr_context *ctx, const char *func, int line)
+ {
++   if (!ctx->cs_fatal_error)
++      vkr_log("fatal context error in %s:%d", func, line);
+    ctx->cs_fatal_error = true;
+ }
++#define vkr_context_set_fatal(ctx) vkr_context_set_fatal_at(ctx, __func__, __LINE__)
+ 
+ static inline bool
+ vkr_context_get_fatal(struct vkr_context *ctx)
+diff --git a/src/venus/vkr_cs.h b/src/venus/vkr_cs.h
+index ac4fbcf..c2cdbbf 100644
+--- a/src/venus/vkr_cs.h
++++ b/src/venus/vkr_cs.h
+@@ -245,10 +245,13 @@ void
+ vkr_cs_decoder_reset(struct vkr_cs_decoder *dec);
+ 
+ static inline void
+-vkr_cs_decoder_set_fatal(const struct vkr_cs_decoder *dec)
++vkr_cs_decoder_set_fatal_at(const struct vkr_cs_decoder *dec, const char *func, int line)
+ {
++   if (!*dec->fatal_error)
++      vkr_log("fatal decoder error in %s:%d", func, line);
+    *((struct vkr_cs_decoder *)dec)->fatal_error = true;
+ }
++#define vkr_cs_decoder_set_fatal(dec) vkr_cs_decoder_set_fatal_at(dec, __func__, __LINE__)
+ 
+ static inline bool
+ vkr_cs_decoder_get_fatal(const struct vkr_cs_decoder *dec)
+diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
+index 162255e..e430e54 100644
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -5,6 +5,8 @@
+ 
+ #include "vkr_device_memory.h"
+ 
++#include <stdatomic.h>
++
+ #include <math.h>
+ #include <sys/mman.h>
+ #include <sys/stat.h>
+@@ -476,6 +478,13 @@ vkr_fix_import_info(struct vkr_context *ctx,
+       if (fd < 0)
+          return false;
+ 
++      /* The guest might not know which memory types the resource can be imported as, and
++       * pick one that only suits the buffer or image.  NVIDIA fails to import system memory
++       * of another process as a device-local type.
++       */
++      if (vkr_select_dma_buf_mem_type_index(dev, fd, alloc_info) != VK_SUCCESS)
++         vkr_log("failed to query the memory types of resource %u", res_info->resourceId);
++
+       local_info->fd = (VkImportMemoryFdInfoKHR){
+          .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
+          .pNext = res_info->pNext,
+@@ -642,6 +651,93 @@ vkr_fix_mappable_info(struct vkr_device *dev,
+    return VK_SUCCESS;
+ }
+ 
++/* tests build with this to pretend that device memory is always full */
++#ifdef VKR_TEST_DEVICE_MEMORY_FULL
++#define VKR_TEST_HOOK                                                                    \
++   if (args->ret == VK_SUCCESS && !is_import &&                                          \
++       vkr_find_overflow_mem_type(dev, args->pAllocateInfo->memoryTypeIndex) !=          \
++          UINT32_MAX) {                                                                  \
++      vk->FreeMemory(args->device, mem->base.handle.device_memory, NULL);                \
++      args->ret = VK_ERROR_OUT_OF_DEVICE_MEMORY;                                         \
++   }
++#else
++#define VKR_TEST_HOOK
++#endif
++
++/* Find the memory type (in driver numbering) to use when device memory runs out, or
++ * UINT32_MAX.  The guest driver reports success before the host allocates, so the app cannot
++ * fall back by itself.  NVIDIA has a type without any property flags, system memory that only
++ * the GPU accesses, which all resources that support device-local memory support as well.
++ */
++static uint32_t
++vkr_find_overflow_mem_type(const struct vkr_device *dev, uint32_t index)
++{
++   const struct vkr_physical_device *physical_dev = dev->physical_device;
++   if (physical_dev->properties.vendorID != 0x10de)
++      return UINT32_MAX;
++
++   VkPhysicalDeviceMemoryProperties props;
++   physical_dev->proc_table.GetPhysicalDeviceMemoryProperties(
++      physical_dev->base.handle.physical_device, &props);
++   if (index >= props.memoryTypeCount ||
++       props.memoryTypes[index].propertyFlags != VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
++      return UINT32_MAX;
++
++   for (uint32_t i = 0; i < props.memoryTypeCount; i++) {
++      if (!props.memoryTypes[i].propertyFlags)
++         return i;
++   }
++   return UINT32_MAX;
++}
++
++/* vkr_device_memory_create_and_add with a fallback for when device memory runs out */
++static struct vkr_device_memory *
++vkr_device_memory_create_with_overflow(struct vkr_context *ctx,
++                                       struct vkr_device *dev,
++                                       struct vn_command_vkAllocateMemory *args,
++                                       bool is_import)
++{
++   struct vn_device_proc_table *vk = &dev->proc_table;
++
++   struct vkr_device_memory *mem =
++      vkr_context_alloc_object(ctx, sizeof(*mem), VK_OBJECT_TYPE_DEVICE_MEMORY, args->pMemory);
++   if (!mem) {
++      args->ret = VK_ERROR_OUT_OF_HOST_MEMORY;
++      return NULL;
++   }
++
++   /* handles in args are replaced */
++   vn_replace_vkAllocateMemory_args_handle(args);
++   args->ret = vk->AllocateMemory(args->device, args->pAllocateInfo, NULL,
++                                  &mem->base.handle.device_memory);
++   VKR_TEST_HOOK
++   if (args->ret == VK_ERROR_OUT_OF_DEVICE_MEMORY && !is_import) {
++      VkMemoryAllocateInfo *alloc_info = (VkMemoryAllocateInfo *)args->pAllocateInfo;
++      const uint32_t index = alloc_info->memoryTypeIndex;
++      const uint32_t overflow_index = vkr_find_overflow_mem_type(dev, index);
++      if (overflow_index != UINT32_MAX) {
++         alloc_info->memoryTypeIndex = overflow_index;
++         args->ret = vk->AllocateMemory(args->device, alloc_info, NULL,
++                                        &mem->base.handle.device_memory);
++         if (args->ret != VK_SUCCESS)
++            alloc_info->memoryTypeIndex = index;
++
++         static atomic_uint overflow_count;
++         const unsigned count = atomic_fetch_add(&overflow_count, 1) + 1;
++         if (util_is_power_of_two_nonzero(count))
++            vkr_log("device memory is full: %u allocations moved to system memory (%d)",
++                    count, (int)args->ret);
++      }
++   }
++   if (args->ret != VK_SUCCESS) {
++      free(mem);
++      return NULL;
++   }
++
++   vkr_device_add_object(ctx, dev, &mem->base);
++   return mem;
++}
++
+ static void
+ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+                               struct vn_command_vkAllocateMemory *args)
+@@ -654,6 +750,8 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+    VkMemoryAllocateInfo *alloc_info = (VkMemoryAllocateInfo *)args->pAllocateInfo;
+    if (unlikely(alloc_info->memoryTypeIndex >=
+                 physical_dev->memory_properties.memoryTypeCount)) {
++      vkr_log("vkAllocateMemory failed: no memory type %u, size %" PRIu64,
++              alloc_info->memoryTypeIndex, (uint64_t)alloc_info->allocationSize);
+       args->ret = VK_ERROR_UNKNOWN;
+       return;
+    }
+@@ -671,6 +769,7 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+    if (prev_of_res_info) {
+       /* translate VkImportMemoryResourceInfoMESA into import info in place */
+       if (!vkr_fix_import_info(ctx, dev, alloc_info, prev_of_res_info, &blob_info)) {
++         vkr_log("vkAllocateMemory failed: cannot import the resource");
+          args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+          return;
+       }
+@@ -688,8 +787,12 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+       /* translate driver export info into renderer export info in place */
+       args->ret =
+          vkr_fix_export_info(dev, alloc_info, is_import, prev_of_export_info, &blob_info);
+-      if (args->ret != VK_SUCCESS)
++      if (args->ret != VK_SUCCESS) {
++         vkr_log("vkAllocateMemory failed (%d) preparing the export: size %" PRIu64 ", type %u",
++                 (int)args->ret, (uint64_t)alloc_info->allocationSize,
++                 alloc_info->memoryTypeIndex);
+          return;
++      }
+    }
+ 
+    /* Skip forcing external if a valid VkImportMemoryResourceInfoMESA is provided, since
+@@ -701,15 +804,23 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+       (property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+    if (might_export_to_map) {
+       args->ret = vkr_fix_mappable_info(dev, alloc_info, &blob_info);
+-      if (args->ret != VK_SUCCESS)
++      if (args->ret != VK_SUCCESS) {
++         vkr_log("vkAllocateMemory failed (%d) preparing the export: size %" PRIu64 ", type %u",
++                 (int)args->ret, (uint64_t)alloc_info->allocationSize,
++                 alloc_info->memoryTypeIndex);
+          return;
++      }
+    }
+ 
+    if (physical_dev->mem_type_spoof && alloc_info->memoryTypeIndex > 0)
+       alloc_info->memoryTypeIndex--;
+ 
+-   struct vkr_device_memory *mem = vkr_device_memory_create_and_add(ctx, args);
++   struct vkr_device_memory *mem =
++      vkr_device_memory_create_with_overflow(ctx, dev, args, is_import);
+    if (!mem) {
++      vkr_log("vkAllocateMemory failed (%d): size %" PRIu64 ", type %u, import %d, export %d",
++              (int)args->ret, (uint64_t)alloc_info->allocationSize,
++              alloc_info->memoryTypeIndex, is_import, might_export_to_share);
+       if (blob_info.fd.fd >= 0)
+          close(blob_info.fd.fd);
+       if (blob_info.gbm_bo)

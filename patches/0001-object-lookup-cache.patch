@@ -1,0 +1,149 @@
+From 6d7284b9f4923f7523172471ec03ff08308c8737 Mon Sep 17 00:00:00 2001
+From: Primitheus <45245557+Primitheus@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 03:28:34 +0000
+Subject: [PATCH] vkr: cache object lookups in the decoder
+
+Every vkCmd* looks up its command buffer and any other handles by id, each time
+taking the context object mutex and hashing the id with XXH32. With 50k push
+constant + draw pairs per frame on NVIDIA that was about 40% of the ring thread.
+
+Add a direct-mapped cache per decoder, invalidated per slot when an object is
+removed from the table.
+---
+ src/venus/vkr_context.h |  2 ++
+ src/venus/vkr_cs.c      | 11 +++++++++-
+ src/venus/vkr_cs.h      | 48 +++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 60 insertions(+), 1 deletion(-)
+
+diff --git a/src/venus/vkr_context.h b/src/venus/vkr_context.h
+index 092c987..4c0d265 100644
+--- a/src/venus/vkr_context.h
++++ b/src/venus/vkr_context.h
+@@ -98,6 +98,7 @@ struct vkr_context {
+ 
+    mtx_t object_mutex;
+    struct hash_table *object_table;
++   struct vkr_object_cache_gens object_gens;
+ 
+    mtx_t resource_mutex;
+    struct hash_table *resource_table;
+@@ -222,6 +223,7 @@ vkr_context_remove_object_locked(struct vkr_context *ctx, struct vkr_object *obj
+ 
+    struct hash_entry *entry = _mesa_hash_table_search(ctx->object_table, &obj->id);
+    if (likely(entry)) {
++      vkr_object_cache_invalidate(&ctx->object_gens, obj->id);
+       vkr_context_free_object(entry);
+       _mesa_hash_table_remove(ctx->object_table, entry);
+    }
+diff --git a/src/venus/vkr_cs.c b/src/venus/vkr_cs.c
+index ef3d16e..df741dd 100644
+--- a/src/venus/vkr_cs.c
++++ b/src/venus/vkr_cs.c
+@@ -56,7 +56,15 @@ vkr_cs_decoder_init(struct vkr_cs_decoder *dec, struct vkr_context *ctx)
+    dec->fatal_error = &ctx->cs_fatal_error;
+    dec->object_table = ctx->object_table;
+    dec->object_mutex = &ctx->object_mutex;
+-   return mtx_init(&dec->resource_mutex, mtx_plain);
++   dec->object_gens = &ctx->object_gens;
++   dec->object_cache = calloc(VKR_OBJECT_CACHE_SIZE, sizeof(*dec->object_cache));
++   if (!dec->object_cache)
++      return thrd_nomem;
++
++   const int ret = mtx_init(&dec->resource_mutex, mtx_plain);
++   if (ret != thrd_success)
++      free(dec->object_cache);
++   return ret;
+ }
+ 
+ void
+@@ -68,6 +76,7 @@ vkr_cs_decoder_fini(struct vkr_cs_decoder *dec)
+    if (pool->buffers)
+       free(pool->buffers);
+ 
++   free(dec->object_cache);
+    mtx_destroy(&dec->resource_mutex);
+ }
+ 
+diff --git a/src/venus/vkr_cs.h b/src/venus/vkr_cs.h
+index 5e7d4b1..ac4fbcf 100644
+--- a/src/venus/vkr_cs.h
++++ b/src/venus/vkr_cs.h
+@@ -15,6 +15,41 @@
+  */
+ #define VKR_CS_DECODER_TEMP_POOL_MAX_SIZE (1u * 1024 * 1024 * 1024)
+ 
++/* Object lookups dominate command buffer decoding: each vkCmd* looks up at least the
++ * command buffer, and the guest allocates ids sequentially.  Each decoder keeps a small
++ * direct-mapped cache in front of the context object table.  The table owner bumps the
++ * generation of a slot before any object that maps to it is freed, which invalidates
++ * that slot in every decoder.
++ *
++ * A hit gives the same guarantee as the locked lookup: the object was in the table at
++ * some point during the call.  Using an object while another ring destroys it is a guest
++ * error in both cases.
++ */
++#define VKR_OBJECT_CACHE_SIZE 1024u
++
++struct vkr_object_cache_gens {
++   _Atomic uint32_t gens[VKR_OBJECT_CACHE_SIZE];
++};
++
++struct vkr_object_cache_entry {
++   vkr_object_id id;
++   struct vkr_object *obj;
++   uint32_t gen;
++};
++
++static inline uint32_t
++vkr_object_cache_slot(vkr_object_id id)
++{
++   return (uint32_t)(id ^ (id >> 10)) & (VKR_OBJECT_CACHE_SIZE - 1);
++}
++
++static inline void
++vkr_object_cache_invalidate(struct vkr_object_cache_gens *gens, vkr_object_id id)
++{
++   atomic_fetch_add_explicit(&gens->gens[vkr_object_cache_slot(id)], 1,
++                             memory_order_release);
++}
++
+ struct vkr_cs_encoder {
+    bool *fatal_error;
+ 
+@@ -63,6 +98,9 @@ struct vkr_cs_decoder_temp_pool {
+ struct vkr_cs_decoder {
+    const struct hash_table *object_table;
+    mtx_t *object_mutex;
++   const struct vkr_object_cache_gens *object_gens;
++   /* only accessed by the thread that owns the decoder */
++   struct vkr_object_cache_entry *object_cache;
+ 
+    bool *fatal_error;
+    struct vkr_cs_decoder_temp_pool temp_pool;
+@@ -308,6 +346,14 @@ vkr_cs_decoder_lookup_object(const struct vkr_cs_decoder *dec,
+    if (!id)
+       return NULL;
+ 
++   const uint32_t slot = vkr_object_cache_slot(id);
++   struct vkr_object_cache_entry *cached = &dec->object_cache[slot];
++   /* read before the table lookup, so that a concurrent removal invalidates the fill */
++   const uint32_t gen =
++      atomic_load_explicit(&dec->object_gens->gens[slot], memory_order_acquire);
++   if (likely(cached->id == id && cached->gen == gen && cached->obj->type == type))
++      return cached->obj;
++
+    mtx_lock(dec->object_mutex);
+    const struct hash_entry *entry =
+       _mesa_hash_table_search((struct hash_table *)dec->object_table, &id);
+@@ -319,6 +365,8 @@ vkr_cs_decoder_lookup_object(const struct vkr_cs_decoder *dec,
+       else
+          vkr_log("failed to look up object %" PRIu64 " of type %d", id, type);
+       vkr_cs_decoder_set_fatal(dec);
++   } else {
++      *cached = (struct vkr_object_cache_entry){ .id = id, .obj = obj, .gen = gen };
+    }
+ 
+    return obj;
+-- 
+2.56.1
+

@@ -1,0 +1,103 @@
+diff --git a/src/venus/vkr_physical_device.c b/src/venus/vkr_physical_device.c
+index 7a2ab7e..7a035e1 100644
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -291,6 +291,61 @@ vkr_physical_device_init_memory_properties(struct vkr_physical_device *physical_
+       }
+    }
+ 
++   /* Without resizable BAR, discrete GPUs have a separate heap of host-visible device
++    * memory of at most 256MB, shared by everything running on the host.  Allocations from
++    * it fail long before its budget suggests to a guest with many processes, and venus
++    * reports memory allocation failures too late for most apps to handle.  Hide the heap,
++    * as drivers without such memory do; apps then use system memory.
++    */
++   physical_dev->mem_type_mask = UINT32_MAX;
++   {
++      VkPhysicalDeviceMemoryProperties *p = &physical_dev->memory_properties;
++      const VkMemoryPropertyFlags flags =
++         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
++      const uint32_t type = p->memoryTypeCount - 1;
++      const uint32_t heap = p->memoryHeapCount - 1;
++      bool removable = p->memoryTypeCount > 1 && p->memoryHeapCount > 1 &&
++                       p->memoryTypes[type].heapIndex == heap &&
++                       (p->memoryTypes[type].propertyFlags & flags) == flags &&
++                       p->memoryHeaps[heap].size <= 256ull * 1024 * 1024;
++      for (uint32_t i = 0; removable && i < type; i++)
++         removable = p->memoryTypes[i].heapIndex != heap;
++      if (removable) {
++         p->memoryTypeCount--;
++         p->memoryHeapCount--;
++         physical_dev->mem_type_mask = (1u << type) - 1;
++      }
++   }
++
++   /* Not all guest drivers support VK_EXT_memory_budget (venus on Windows does not), and
++    * apps then assume that they can use all of the device memory.  On a desktop, the host and
++    * other guest processes use a good part of it.  Report what is available to this process
++    * now, minus some for what cannot be moved to system memory later and for other processes.
++    */
++   if (physical_dev->EXT_memory_budget) {
++      VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = {
++         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT,
++      };
++      VkPhysicalDeviceMemoryProperties2 props2 = {
++         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2,
++         .pNext = &budget,
++      };
++      vk->GetPhysicalDeviceMemoryProperties2(handle, &props2);
++
++      const VkDeviceSize reserve = 768ull * 1024 * 1024;
++      const VkDeviceSize min_size = 1024ull * 1024 * 1024;
++      VkPhysicalDeviceMemoryProperties *p = &physical_dev->memory_properties;
++      for (uint32_t i = 0; i < p->memoryHeapCount; i++) {
++         VkMemoryHeap *heap = &p->memoryHeaps[i];
++         if (!(heap->flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) || heap->size <= min_size ||
++             !budget.heapBudget[i])
++            continue;
++         VkDeviceSize size = budget.heapBudget[i];
++         size = size > reserve ? size - reserve : 0;
++         heap->size = MIN2(heap->size, MAX2(size, min_size));
++      }
++   }
++
+    /* VKR_HEAP_MEMORY_PERCENT controls the Vulkan memory heap capacity exposed to the
+     * driver side. To be noted, it doesn't enforce the maximium device memory alloc,
+     * but serves as a hint to steer the system and app default behavior. To actually
+@@ -455,6 +510,8 @@ vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev)
+          physical_dev->EXT_external_memory_dma_buf = true;
+       else if (!strcmp(props->extensionName, VK_KHR_EXTERNAL_FENCE_FD_EXTENSION_NAME))
+          physical_dev->KHR_external_fence_fd = true;
++      else if (!strcmp(props->extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME))
++         physical_dev->EXT_memory_budget = true;
+       else if (!strcmp(props->extensionName, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME))
+          physical_dev->EXT_external_memory_host = true;
+       else if (!strcmp(props->extensionName,
+diff --git a/src/venus/vkr_physical_device.h b/src/venus/vkr_physical_device.h
+index 6b7330f..b4cb200 100644
+--- a/src/venus/vkr_physical_device.h
++++ b/src/venus/vkr_physical_device.h
+@@ -29,12 +29,15 @@ struct vkr_physical_device {
+    bool KHR_external_semaphore_fd;
+ 
+    bool EXT_external_memory_host;
++   bool EXT_memory_budget;
+ 
+    bool ANDROID_external_memory_android_hardware_buffer;
+    bool EXT_queue_family_foreign;
+ 
+    VkPhysicalDeviceMemoryProperties memory_properties;
+    bool mem_type_spoof;
++   /* memory types not hidden from the guest, in guest numbering */
++   uint32_t mem_type_mask;
+    VkPhysicalDeviceIDProperties id_properties;
+    VkPhysicalDeviceExternalMemoryHostPropertiesEXT host_ptr_props;
+    bool is_dma_buf_fd_export_supported;
+@@ -63,6 +66,7 @@ vkr_physical_device_mem_type_spoof(const struct vkr_physical_device *physical_de
+ {
+    if (physical_dev->mem_type_spoof)
+       *mem_type_bits = (*mem_type_bits << 1) | (*mem_type_bits & 1u);
++   *mem_type_bits &= physical_dev->mem_type_mask;
+ }
+ 
+ #endif /* VKR_PHYSICAL_DEVICE_H */

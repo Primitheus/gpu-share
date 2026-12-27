@@ -1,0 +1,16 @@
+# upstream sources and builds
+/virglrenderer-next/
+/virglrenderer-src/
+/qemu-yttrium/
+# Unigine Superposition (not redistributable) and its logs
+/superposition/
+# superseded files, kept locally
+/old/
+# VM disks, firmware state, drivers, machine-specific XML: only the scripts are tracked
+/testvm/*
+!/testvm/*.py
+!/testvm/*.ps1
+!/testvm/local.example.json
+!/testvm/qemu-boxed
+!/testvm/virtiofsd-boxed
+__pycache__/

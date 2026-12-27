@@ -1,0 +1,78 @@
+== native
+device: NVIDIA GeForce RTX 3070
+empty submit + wait (round trip)     22015.1 /s     0.045 ms
+1,000 draws/frame                    12928.4 /s     0.077 ms
+10,000 draws/frame                    1792.0 /s     0.558 ms
+50,000 draws/frame                     380.0 /s     2.632 ms
+GPU-heavy, 10 fullscreen draws          14.7 /s    68.094 ms
+GPU-heavy + 1440p CPU readback          14.4 /s    69.555 ms
+== venus fix OFF
+device: Virtio-GPU Venus (NVIDIA GeForce RTX 3070)
+empty submit + wait (round trip)        97.4 /s    10.262 ms
+1,000 draws/frame                      191.3 /s     5.227 ms
+10,000 draws/frame                     161.2 /s     6.204 ms
+50,000 draws/frame                     100.2 /s     9.981 ms
+GPU-heavy, 10 fullscreen draws          14.0 /s    71.357 ms
+GPU-heavy + 1440p CPU readback          14.1 /s    70.814 ms
+rc 0
+== venus fix ON
+device: Virtio-GPU Venus (NVIDIA GeForce RTX 3070)
+empty submit + wait (round trip)      6495.7 /s     0.154 ms
+1,000 draws/frame                     4995.8 /s     0.200 ms
+10,000 draws/frame                     714.3 /s     1.400 ms
+50,000 draws/frame                     152.0 /s     6.578 ms
+GPU-heavy, 10 fullscreen draws          14.4 /s    69.451 ms
+GPU-heavy + 1440p CPU readback          14.4 /s    69.683 ms
+rc 0
+== native
+device: NVIDIA GeForce RTX 3070
+empty submit + wait (round trip)     19401.8 /s     0.052 ms
+1,000 draws/frame                    10603.6 /s     0.094 ms
+10,000 draws/frame                    1857.2 /s     0.538 ms
+50,000 draws/frame                     374.5 /s     2.671 ms
+GPU-heavy, 10 fullscreen draws          14.8 /s    67.579 ms
+GPU-heavy + 1440p CPU readback          14.4 /s    69.369 ms
+== venus fix OFF
+device: Virtio-GPU Venus (NVIDIA GeForce RTX 3070)
+empty submit + wait (round trip)       120.1 /s     8.326 ms
+1,000 draws/frame                      190.2 /s     5.258 ms
+10,000 draws/frame                     163.7 /s     6.110 ms
+50,000 draws/frame                      98.4 /s    10.166 ms
+GPU-heavy, 10 fullscreen draws          14.6 /s    68.376 ms
+GPU-heavy + 1440p CPU readback          14.1 /s    70.891 ms
+rc 0
+== venus fix ON
+device: Virtio-GPU Venus (NVIDIA GeForce RTX 3070)
+empty submit + wait (round trip)      6515.0 /s     0.153 ms
+1,000 draws/frame                     4229.9 /s     0.236 ms
+10,000 draws/frame                     639.3 /s     1.564 ms
+50,000 draws/frame                     134.2 /s     7.450 ms
+GPU-heavy, 10 fullscreen draws          15.1 /s    66.307 ms
+GPU-heavy + 1440p CPU readback          14.4 /s    69.429 ms
+rc 0
+== native
+device: NVIDIA GeForce RTX 3070
+empty submit + wait (round trip)     14865.0 /s     0.067 ms
+1,000 draws/frame                     8234.7 /s     0.121 ms
+10,000 draws/frame                    1654.2 /s     0.605 ms
+50,000 draws/frame                     311.0 /s     3.215 ms
+GPU-heavy, 10 fullscreen draws          14.8 /s    67.774 ms
+GPU-heavy + 1440p CPU readback          14.1 /s    71.147 ms
+== venus fix OFF
+device: Virtio-GPU Venus (NVIDIA GeForce RTX 3070)
+empty submit + wait (round trip)       106.2 /s     9.415 ms
+1,000 draws/frame                      237.8 /s     4.206 ms
+10,000 draws/frame                     158.6 /s     6.306 ms
+50,000 draws/frame                      91.9 /s    10.879 ms
+GPU-heavy, 10 fullscreen draws          14.9 /s    67.160 ms
+GPU-heavy + 1440p CPU readback          13.4 /s    74.541 ms
+rc 0
+== venus fix ON
+device: Virtio-GPU Venus (NVIDIA GeForce RTX 3070)
+empty submit + wait (round trip)      3262.4 /s     0.307 ms
+1,000 draws/frame                     3461.9 /s     0.289 ms
+10,000 draws/frame                     625.9 /s     1.598 ms
+50,000 draws/frame                     135.8 /s     7.364 ms
+GPU-heavy, 10 fullscreen draws          14.8 /s    67.595 ms
+GPU-heavy + 1440p CPU readback          14.2 /s    70.380 ms
+rc 0

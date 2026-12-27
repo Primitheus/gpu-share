@@ -1,0 +1,7 @@
+{
+  "base_disk": "/path/to/windows.qcow2",
+  "shares_mount": "/path/to/drive",
+  "shares": {
+    "Games": "/path/to/drive/Games"
+  }
+}

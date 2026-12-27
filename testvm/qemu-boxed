@@ -1,0 +1,43 @@
+#!/usr/bin/python3 -I
+# Runs QEMU (and the virgl_render_server processes it starts) in a bubblewrap box. libvirt uses this as the emulator.
+# Inside: no home folder, no network, no other processes; only the files listed here.
+import json, os, re, sys
+P = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+T, Q, V = P + '/testvm', P + '/qemu-yttrium', P + '/virglrenderer-next/build-budget'
+H, RUN = os.path.expanduser('~'), f'/run/user/{os.getuid()}'
+args = sys.argv[1:]
+# libvirt's capability probe: no guest, and it must daemonize, which cannot outlive the box
+mach = [args[i + 1] for i, a in enumerate(args[:-1]) if a == '-machine']
+if '-daemonize' in args and len(mach) == 1 and mach[0].split(',')[0] == 'none' \
+        and not any(a in ('-drive', '-blockdev', '-device', '-kernel', '-cdrom') for a in args):
+    os.execv(Q + '/bin/qemu-system-x86_64', [Q + '/bin/qemu-system-x86_64'] + args)
+# libvirt's default sandbox, minus two rules the render server needs lifted: spawn (start it) and elevateprivileges
+# (it also blocks setsid/setpgid). bwrap still sets no_new_privs and drops all capabilities.
+args = [a.replace('spawn=deny', 'spawn=allow').replace('elevateprivileges=deny', 'elevateprivileges=allow') if i and args[i - 1] == '-sandbox' else a for i, a in enumerate(args)]
+b = ['/usr/bin/bwrap', '--unshare-all', '--unshare-user', '--disable-userns', '--die-with-parent', '--new-session', '--clearenv',
+     '--ro-bind', '/usr', '/usr', '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib', '/lib64', '--symlink', 'usr/bin', '/bin',
+     '--proc', '/proc', '--dev', '/dev', '--ro-bind', '/sys', '/sys', '--tmpfs', '/tmp', '--tmpfs', '/run']
+for d in ('kvm', 'udmabuf', 'dri', 'nvidia0', 'nvidiactl', 'nvidia-modeset', 'nvidia-uvm', 'nvidia-uvm-tools', 'nvidia-caps'):
+    b += ['--dev-bind-try', '/dev/' + d, '/dev/' + d]
+for f in ('ld.so.cache', 'vulkan', 'glvnd', 'egl', 'drirc'):
+    b += ['--ro-bind-try', '/etc/' + f, '/etc/' + f]
+for d in (Q, V):
+    b += ['--ro-bind', d, d]
+base = json.load(open(T + '/local.json'))['base_disk']
+b += ['--ro-bind', base, base]
+for f in ('venera.iso', 'bench.iso'):
+    b += ['--ro-bind-try', f'{T}/{f}', f'{T}/{f}']
+for f in ('overlay.qcow2', 'VARS.fd'):
+    b += ['--bind', f'{T}/{f}', f'{T}/{f}']
+os.makedirs(T + '/box-home', exist_ok=True)      # keeps NVIDIA's shader cache between boots
+b += ['--bind', T + '/box-home', '/home/box']
+# per-VM runtime folders that libvirt created for this process; never libvirt's own control sockets or VM definitions
+ok = re.compile('(' + re.escape(H) + r'/\.config/libvirt/qemu/lib/(?:domain-\d+-win11-gputest|qmp-\w+)|'
+                + re.escape(RUN) + r'/libvirt/qemu/run/swtpm/[\w-]+-swtpm\.sock)')
+for d in sorted({m for a in args for m in ok.findall(a)}):
+    b += ['--bind', d, d]
+env = {'HOME': '/home/box', 'PATH': '/usr/bin', 'LC_ALL': 'C', 'LD_LIBRARY_PATH': V + '/src',
+       'RENDER_SERVER_EXEC_PATH': V + '/server/virgl_render_server'}
+for k in env:
+    b += ['--setenv', k, env[k]]
+os.execv(b[0], b + ['--', Q + '/bin/qemu-system-x86_64'] + args)

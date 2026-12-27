@@ -1,0 +1,620 @@
+diff --git a/src/venus/vkr_command_buffer.c b/src/venus/vkr_command_buffer.c
+index 766c5c7..f05872a 100644
+--- a/src/venus/vkr_command_buffer.c
++++ b/src/venus/vkr_command_buffer.c
+@@ -6,6 +6,7 @@
+ #include "vkr_command_buffer.h"
+ 
+ #include "vkr_command_buffer_gen.h"
++#include "vkr_image.h"
+ 
+ #ifdef __clang__
+ #pragma clang diagnostic ignored "-Wgnu-zero-variadic-macro-arguments"
+@@ -125,6 +126,8 @@ vkr_dispatch_vkBeginCommandBuffer(UNUSED struct vn_dispatch_context *dispatch,
+    struct vkr_command_buffer *cmd = vkr_command_buffer_from_handle(args->commandBuffer);
+    struct vn_device_proc_table *vk = &cmd->device->proc_table;
+ 
++   cmd->shadow_copy_count = 0;
++
+    vn_replace_vkBeginCommandBuffer_args_handle(args);
+    args->ret = vk->BeginCommandBuffer(args->commandBuffer, args->pBeginInfo);
+ }
+@@ -793,18 +796,182 @@ vkr_dispatch_vkCmdEndConditionalRenderingEXT(
+    VKR_CMD_CALL(CmdEndConditionalRenderingEXT, args);
+ }
+ 
++static void
++vkr_cmd_image_barrier(struct vkr_command_buffer *cmd,
++                      VkImage image,
++                      VkImageLayout old_layout,
++                      VkImageLayout new_layout)
++{
++   const VkAccessFlags access = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
++   const VkImageMemoryBarrier barrier = {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++      .srcAccessMask = access,
++      .dstAccessMask = access,
++      .oldLayout = old_layout,
++      .newLayout = new_layout,
++      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++      .image = image,
++      .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
++   };
++   cmd->device->proc_table.CmdPipelineBarrier(
++      cmd->base.handle.command_buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++      VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &barrier);
++}
++
++static void
++vkr_cmd_copy_image_area(struct vkr_command_buffer *cmd, VkImage src, VkImage dst)
++{
++   const VkRect2D *area = &cmd->shadow_copy_area;
++   const VkImageCopy region = {
++      .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
++      .srcOffset = { area->offset.x, area->offset.y, 0 },
++      .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
++      .dstOffset = { area->offset.x, area->offset.y, 0 },
++      .extent = { area->extent.width, area->extent.height, 1 },
++   };
++   cmd->device->proc_table.CmdCopyImage(
++      cmd->base.handle.command_buffer, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst,
++      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
++}
++
++/* Replace linear color targets that cannot be rendered to (see vkr_linear_target).  Must be
++ * called before the handles in info are replaced; *out_views gets the replacements.
++ */
++static uint32_t
++vkr_cmd_begin_shadows(struct vkr_command_buffer *cmd,
++                      const VkRenderingInfo *info,
++                      VkImageView out_views[static VKR_MAX_SHADOW_COPIES])
++{
++   uint32_t mask = 0;
++   uint32_t target_count = 0;
++
++   cmd->shadow_copy_count = 0;
++
++   const uint32_t count = MIN2(info->colorAttachmentCount, VKR_MAX_SHADOW_COPIES);
++   for (uint32_t i = 0; i < count; i++) {
++      struct vkr_image_view *view =
++         vkr_image_view_from_handle(info->pColorAttachments[i].imageView);
++      if (!view)
++         continue;
++      target_count++;
++      if (view->linear)
++         mask |= 1u << i;
++   }
++   if (!mask)
++      return 0;
++
++   if ((info->pDepthAttachment && info->pDepthAttachment->imageView) ||
++       (info->pStencilAttachment && info->pStencilAttachment->imageView))
++      target_count++;
++   /* commands are not allowed between suspended and resumed rendering */
++   if (target_count < 2 ||
++       (info->flags & (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT)))
++      return 0;
++
++   /* nothing is rendered outside of the render area, and it must be inside all targets */
++   const int64_t x0 = MAX2(info->renderArea.offset.x, 0);
++   const int64_t y0 = MAX2(info->renderArea.offset.y, 0);
++   int64_t x1 = (int64_t)info->renderArea.offset.x + info->renderArea.extent.width;
++   int64_t y1 = (int64_t)info->renderArea.offset.y + info->renderArea.extent.height;
++   u_foreach_bit (i, mask) {
++      const struct vkr_linear_target *target =
++         vkr_image_view_from_handle(info->pColorAttachments[i].imageView)->linear;
++      x1 = MIN2(x1, (int64_t)target->extent.width);
++      y1 = MIN2(y1, (int64_t)target->extent.height);
++   }
++   if (x1 <= x0 || y1 <= y0)
++      return 0;
++   cmd->shadow_copy_area = (VkRect2D){
++      .offset = { (int32_t)x0, (int32_t)y0 },
++      .extent = { (uint32_t)(x1 - x0), (uint32_t)(y1 - y0) },
++   };
++
++   u_foreach_bit (i, mask) {
++      const VkRenderingAttachmentInfo *att = &info->pColorAttachments[i];
++      struct vkr_image_view *view = vkr_image_view_from_handle(att->imageView);
++
++      out_views[i] = vkr_image_view_get_shadow(cmd->device, view);
++      if (!out_views[i]) {
++         mask &= ~(1u << i);
++         continue;
++      }
++
++      const VkImage image = view->linear->image;
++      const VkImage shadow = view->linear->shadow;
++      VkImageLayout shadow_layout = VK_IMAGE_LAYOUT_UNDEFINED;
++      if (att->loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR &&
++          att->loadOp != VK_ATTACHMENT_LOAD_OP_DONT_CARE) {
++         vkr_cmd_image_barrier(cmd, image, att->imageLayout,
++                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
++         vkr_cmd_image_barrier(cmd, shadow, VK_IMAGE_LAYOUT_UNDEFINED,
++                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
++         vkr_cmd_copy_image_area(cmd, image, shadow);
++         vkr_cmd_image_barrier(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++                               att->imageLayout);
++         shadow_layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++      }
++      vkr_cmd_image_barrier(cmd, shadow, shadow_layout,
++                            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
++
++      if (att->storeOp == VK_ATTACHMENT_STORE_OP_STORE) {
++         cmd->shadow_copies[cmd->shadow_copy_count++] = (struct vkr_shadow_copy){
++            .image = image,
++            .layout = att->imageLayout,
++            .shadow = shadow,
++         };
++      }
++   }
++
++   return mask;
++}
++
++static void
++vkr_cmd_end_shadows(struct vkr_command_buffer *cmd)
++{
++   for (uint32_t i = 0; i < cmd->shadow_copy_count; i++) {
++      const struct vkr_shadow_copy *copy = &cmd->shadow_copies[i];
++      vkr_cmd_image_barrier(cmd, copy->shadow, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
++                            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
++      vkr_cmd_image_barrier(cmd, copy->image, copy->layout,
++                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
++      vkr_cmd_copy_image_area(cmd, copy->shadow, copy->image);
++      vkr_cmd_image_barrier(cmd, copy->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++                            copy->layout);
++   }
++   cmd->shadow_copy_count = 0;
++}
++
+ static void
+ vkr_dispatch_vkCmdBeginRendering(UNUSED struct vn_dispatch_context *ctx,
+                                  struct vn_command_vkCmdBeginRendering *args)
+ {
+-   VKR_CMD_CALL(CmdBeginRendering, args, args->pRenderingInfo);
++   struct vkr_command_buffer *cmd = vkr_command_buffer_from_handle(args->commandBuffer);
++   struct vn_device_proc_table *vk = &cmd->device->proc_table;
++
++   VkImageView shadow_views[VKR_MAX_SHADOW_COPIES];
++   const uint32_t shadow_mask =
++      vkr_cmd_begin_shadows(cmd, args->pRenderingInfo, shadow_views);
++
++   vn_replace_vkCmdBeginRendering_args_handle(args);
++
++   u_foreach_bit (i, shadow_mask) {
++      VkRenderingAttachmentInfo *att =
++         (VkRenderingAttachmentInfo *)&args->pRenderingInfo->pColorAttachments[i];
++      att->imageView = shadow_views[i];
++      att->imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
++   }
++   vk->CmdBeginRendering(args->commandBuffer, args->pRenderingInfo);
+ }
+ 
+ static void
+ vkr_dispatch_vkCmdEndRendering(UNUSED struct vn_dispatch_context *ctx,
+                                struct vn_command_vkCmdEndRendering *args)
+ {
++   struct vkr_command_buffer *cmd = vkr_command_buffer_from_handle(args->commandBuffer);
++
+    VKR_CMD_CALL(CmdEndRendering, args);
++   vkr_cmd_end_shadows(cmd);
+ }
+ 
+ static void
+@@ -1271,7 +1438,10 @@ static void
+ vkr_dispatch_vkCmdEndRendering2KHR(UNUSED struct vn_dispatch_context *ctx,
+                                    struct vn_command_vkCmdEndRendering2KHR *args)
+ {
++   struct vkr_command_buffer *cmd = vkr_command_buffer_from_handle(args->commandBuffer);
++
+    VKR_CMD_CALL(CmdEndRendering2KHR, args, args->pRenderingEndInfo);
++   vkr_cmd_end_shadows(cmd);
+ }
+ 
+ static void
+diff --git a/src/venus/vkr_command_buffer.h b/src/venus/vkr_command_buffer.h
+index 90b6d38..5a6225c 100644
+--- a/src/venus/vkr_command_buffer.h
++++ b/src/venus/vkr_command_buffer.h
+@@ -17,10 +17,23 @@ struct vkr_command_pool {
+ };
+ VKR_DEFINE_OBJECT_CAST(command_pool, VK_OBJECT_TYPE_COMMAND_POOL, VkCommandPool)
+ 
++#define VKR_MAX_SHADOW_COPIES 8
++
+ struct vkr_command_buffer {
+    struct vkr_object base;
+ 
+    struct vkr_device *device;
++
++   /* color targets of the current vkCmdBeginRendering that are replaced by their shadows,
++    * to be copied back when it ends (see vkr_linear_target)
++    */
++   struct vkr_shadow_copy {
++      VkImage image;
++      VkImageLayout layout;
++      VkImage shadow;
++   } shadow_copies[VKR_MAX_SHADOW_COPIES];
++   uint32_t shadow_copy_count;
++   VkRect2D shadow_copy_area;
+ };
+ VKR_DEFINE_OBJECT_CAST(command_buffer, VK_OBJECT_TYPE_COMMAND_BUFFER, VkCommandBuffer)
+ 
+diff --git a/src/venus/vkr_device.c b/src/venus/vkr_device.c
+index f196d87..343c494 100644
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -11,6 +11,7 @@
+ #include "vkr_context.h"
+ #include "vkr_descriptor_set.h"
+ #include "vkr_device_memory.h"
++#include "vkr_image.h"
+ #include "vkr_physical_device.h"
+ #include "vkr_queue.h"
+ 
+@@ -227,6 +228,7 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+    list_inithead(&dev->free_syncs);
+ 
+    mtx_init(&dev->object_mutex, mtx_plain);
++   mtx_init(&dev->linear_target_mutex, mtx_plain);
+    list_inithead(&dev->objects);
+ 
+    list_add(&dev->base.track_head, &physical_dev->devices);
+@@ -328,6 +330,12 @@ vkr_device_object_destroy(struct vkr_context *ctx,
+    case VK_OBJECT_TYPE_DEVICE_MEMORY:
+       vkr_device_memory_release((struct vkr_device_memory *)obj);
+       break;
++   case VK_OBJECT_TYPE_IMAGE:
++      vkr_image_release(dev, (struct vkr_image *)obj, ctx->on_worker_thread);
++      break;
++   case VK_OBJECT_TYPE_IMAGE_VIEW:
++      vkr_image_view_release(dev, (struct vkr_image_view *)obj, ctx->on_worker_thread);
++      break;
+    case VK_OBJECT_TYPE_DESCRIPTOR_POOL:
+       /* Destroying VkDescriptorPool frees all VkDescriptorSet allocated inside. */
+       vkr_descriptor_pool_release(ctx, (struct vkr_descriptor_pool *)obj);
+@@ -365,6 +373,7 @@ vkr_device_destroy(struct vkr_context *ctx, struct vkr_device *dev, bool destroy
+    }
+ 
+    mtx_destroy(&dev->object_mutex);
++   mtx_destroy(&dev->linear_target_mutex);
+ 
+    list_for_each_entry_safe (struct vkr_queue, queue, &dev->queues, base.track_head)
+       vkr_queue_destroy(ctx, queue);
+diff --git a/src/venus/vkr_device.h b/src/venus/vkr_device.h
+index cac0a21..f45d625 100644
+--- a/src/venus/vkr_device.h
++++ b/src/venus/vkr_device.h
+@@ -27,6 +27,9 @@ struct vkr_device {
+    mtx_t object_mutex;
+    struct list_head objects;
+ 
++   /* protects lazy creation of vkr_linear_target shadows */
++   mtx_t linear_target_mutex;
++
+    /* set when EXT_external_memory_host is supported */
+    PFN_vkGetMemoryHostPointerPropertiesEXT GetMemoryHostPointerPropertiesEXT;
+ 
+diff --git a/src/venus/vkr_image.c b/src/venus/vkr_image.c
+index e1dee8e..c4197d9 100644
+--- a/src/venus/vkr_image.c
++++ b/src/venus/vkr_image.c
+@@ -8,6 +8,166 @@
+ #include "vkr_image_gen.h"
+ #include "vkr_physical_device.h"
+ 
++static void
++vkr_linear_target_unref(struct vkr_device *dev,
++                        struct vkr_linear_target *target,
++                        bool destroy_vk)
++{
++   struct vn_device_proc_table *vk = &dev->proc_table;
++   VkDevice device = dev->base.handle.device;
++
++   if (!target || atomic_fetch_sub(&target->refcount, 1) != 1)
++      return;
++
++   if (destroy_vk) {
++      vk->DestroyImage(device, target->shadow, NULL);
++      vk->FreeMemory(device, target->shadow_memory, NULL);
++   }
++   free(target);
++}
++
++void
++vkr_image_release(struct vkr_device *dev, struct vkr_image *img, bool destroy_vk)
++{
++   vkr_linear_target_unref(dev, img->linear, destroy_vk);
++   img->linear = NULL;
++}
++
++void
++vkr_image_view_release(struct vkr_device *dev,
++                       struct vkr_image_view *view,
++                       bool destroy_vk)
++{
++   if (destroy_vk && view->shadow_view)
++      dev->proc_table.DestroyImageView(dev->base.handle.device, view->shadow_view, NULL);
++   view->shadow_view = VK_NULL_HANDLE;
++   vkr_linear_target_unref(dev, view->linear, destroy_vk);
++   view->linear = NULL;
++}
++
++static bool
++vkr_linear_target_init_shadow(struct vkr_device *dev, struct vkr_linear_target *target)
++{
++   struct vn_device_proc_table *vk = &dev->proc_table;
++   VkDevice device = dev->base.handle.device;
++
++   if (target->shadow)
++      return true;
++   if (target->failed)
++      return false;
++   target->failed = true;
++
++   const VkImageCreateInfo image_info = {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
++      .flags = target->flags,
++      .imageType = VK_IMAGE_TYPE_2D,
++      .format = target->format,
++      .extent = { target->extent.width, target->extent.height, 1 },
++      .mipLevels = 1,
++      .arrayLayers = 1,
++      .samples = VK_SAMPLE_COUNT_1_BIT,
++      .tiling = VK_IMAGE_TILING_OPTIMAL,
++      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
++               VK_IMAGE_USAGE_TRANSFER_DST_BIT,
++      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
++   };
++   VkImage shadow;
++   VkResult result = vk->CreateImage(device, &image_info, NULL, &shadow);
++   if (result != VK_SUCCESS)
++      goto fail;
++
++   VkMemoryRequirements reqs;
++   vk->GetImageMemoryRequirements(device, shadow, &reqs);
++
++   /* not physical_dev->memory_properties, whose types may be renumbered */
++   VkPhysicalDeviceMemoryProperties props;
++   dev->physical_device->proc_table.GetPhysicalDeviceMemoryProperties(
++      dev->physical_device->base.handle.physical_device, &props);
++   uint32_t type = 0;
++   while (type < props.memoryTypeCount &&
++          !((reqs.memoryTypeBits & (1u << type)) &&
++            (props.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)))
++      type++;
++
++   VkDeviceMemory memory = VK_NULL_HANDLE;
++   result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   if (type < props.memoryTypeCount) {
++      const VkMemoryAllocateInfo alloc_info = {
++         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++         .allocationSize = reqs.size,
++         .memoryTypeIndex = type,
++      };
++      result = vk->AllocateMemory(device, &alloc_info, NULL, &memory);
++   }
++   /* device memory is full: use system memory that only the GPU accesses */
++   for (uint32_t i = 0; result == VK_ERROR_OUT_OF_DEVICE_MEMORY && i < props.memoryTypeCount;
++        i++) {
++      if (!(reqs.memoryTypeBits & (1u << i)) || props.memoryTypes[i].propertyFlags)
++         continue;
++      const VkMemoryAllocateInfo alloc_info = {
++         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++         .allocationSize = reqs.size,
++         .memoryTypeIndex = i,
++      };
++      result = vk->AllocateMemory(device, &alloc_info, NULL, &memory);
++      break;
++   }
++   if (result == VK_SUCCESS)
++      result = vk->BindImageMemory(device, shadow, memory, 0);
++   if (result != VK_SUCCESS) {
++      vk->DestroyImage(device, shadow, NULL);
++      vk->FreeMemory(device, memory, NULL);
++      goto fail;
++   }
++
++   target->shadow = shadow;
++   target->shadow_memory = memory;
++   target->failed = false;
++   return true;
++
++fail:
++   vkr_log("failed to create the shadow of a linear color target (%d)", (int)result);
++   return false;
++}
++
++VkImageView
++vkr_image_view_get_shadow(struct vkr_device *dev, struct vkr_image_view *view)
++{
++   struct vn_device_proc_table *vk = &dev->proc_table;
++
++   mtx_lock(&dev->linear_target_mutex);
++   if (!view->shadow_view && vkr_linear_target_init_shadow(dev, view->linear)) {
++      const VkImageViewCreateInfo view_info = {
++         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
++         .image = view->linear->shadow,
++         .viewType = VK_IMAGE_VIEW_TYPE_2D,
++         .format = view->format,
++         .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
++      };
++      if (vk->CreateImageView(dev->base.handle.device, &view_info, NULL,
++                              &view->shadow_view) != VK_SUCCESS)
++         view->shadow_view = VK_NULL_HANDLE;
++   }
++   const VkImageView shadow_view = view->shadow_view;
++   mtx_unlock(&dev->linear_target_mutex);
++
++   return shadow_view;
++}
++
++/* whether the image might need a shadow, going by its create info */
++static bool
++vkr_image_might_be_linear_target(const struct vkr_device *dev,
++                                 const VkImageCreateInfo *info)
++{
++   return dev->physical_device->properties.vendorID == 0x10de &&
++          (info->tiling == VK_IMAGE_TILING_LINEAR ||
++           info->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) &&
++          (info->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
++          info->imageType == VK_IMAGE_TYPE_2D && info->mipLevels == 1 &&
++          info->arrayLayers == 1 && info->samples == VK_SAMPLE_COUNT_1_BIT;
++}
++
+ static void
+ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
+                            struct vn_command_vkCreateImage *args)
+@@ -31,13 +191,50 @@ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
+     * situation because the app does not consider the memory external.
+     */
+ 
+-   vkr_image_create_and_add(dispatch->data, args);
++   struct vkr_device *dev = vkr_device_from_handle(args->device);
++   VkImageCreateInfo *info = (VkImageCreateInfo *)args->pCreateInfo;
++   const bool might_be_linear = vkr_image_might_be_linear_target(dev, info);
++   if (might_be_linear) {
++      /* for copies from and to the shadow */
++      info->usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++   }
++
++   struct vkr_image *img = vkr_image_create_and_add(dispatch->data, args);
++   if (!img || !might_be_linear)
++      return;
++
++   if (info->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
++      VkImageDrmFormatModifierPropertiesEXT props = {
++         .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_PROPERTIES_EXT,
++      };
++      if (!dev->proc_table.GetImageDrmFormatModifierPropertiesEXT ||
++          dev->proc_table.GetImageDrmFormatModifierPropertiesEXT(
++             args->device, img->base.handle.image, &props) != VK_SUCCESS ||
++          props.drmFormatModifier != 0 /* DRM_FORMAT_MOD_LINEAR */)
++         return;
++   }
++
++   struct vkr_linear_target *target = calloc(1, sizeof(*target));
++   if (!target)
++      return;
++   atomic_init(&target->refcount, 1);
++   target->image = img->base.handle.image;
++   target->format = info->format;
++   target->extent = (VkExtent2D){ info->extent.width, info->extent.height };
++   target->flags = info->flags & (VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
++                                  VK_IMAGE_CREATE_EXTENDED_USAGE_BIT);
++   img->linear = target;
+ }
+ 
+ static void
+ vkr_dispatch_vkDestroyImage(struct vn_dispatch_context *dispatch,
+                             struct vn_command_vkDestroyImage *args)
+ {
++   struct vkr_device *dev = vkr_device_from_handle(args->device);
++   struct vkr_image *img = vkr_image_from_handle(args->image);
++   if (img)
++      vkr_image_release(dev, img, true);
++
+    vkr_image_destroy_and_remove(dispatch->data, args);
+ }
+ 
+@@ -176,13 +373,27 @@ static void
+ vkr_dispatch_vkCreateImageView(struct vn_dispatch_context *dispatch,
+                                struct vn_command_vkCreateImageView *args)
+ {
+-   vkr_image_view_create_and_add(dispatch->data, args);
++   struct vkr_image *img = vkr_image_from_handle(args->pCreateInfo->image);
++   struct vkr_linear_target *linear = img ? img->linear : NULL;
++
++   struct vkr_image_view *view = vkr_image_view_create_and_add(dispatch->data, args);
++   if (!view || !linear)
++      return;
++
++   atomic_fetch_add(&linear->refcount, 1);
++   view->linear = linear;
++   view->format = args->pCreateInfo->format;
+ }
+ 
+ static void
+ vkr_dispatch_vkDestroyImageView(struct vn_dispatch_context *dispatch,
+                                 struct vn_command_vkDestroyImageView *args)
+ {
++   struct vkr_device *dev = vkr_device_from_handle(args->device);
++   struct vkr_image_view *view = vkr_image_view_from_handle(args->imageView);
++   if (view)
++      vkr_image_view_release(dev, view, true);
++
+    vkr_image_view_destroy_and_remove(dispatch->data, args);
+ }
+ 
+diff --git a/src/venus/vkr_image.h b/src/venus/vkr_image.h
+index 70a9800..93078da 100644
+--- a/src/venus/vkr_image.h
++++ b/src/venus/vkr_image.h
+@@ -6,15 +6,45 @@
+ #ifndef VKR_IMAGE_H
+ #define VKR_IMAGE_H
+ 
++#include <stdatomic.h>
++
+ #include "vkr_common.h"
+ 
++struct vkr_device;
++
++/* NVIDIA GPUs raise a graphics class error (Xid 69) and lose the device when a pitch-linear
++ * color target is rendered to together with a depth/stencil target or another color target.
++ * Linear images shared between guest processes are used like that, as the guest cannot know.
++ * Such rendering goes to a private optimal image (the shadow) instead, which is filled from
++ * the linear image before and copied back after.
++ */
++struct vkr_linear_target {
++   atomic_int refcount; /* the image and its views */
++
++   VkImage image;
++   VkFormat format;
++   VkExtent2D extent;
++   VkImageCreateFlags flags;
++
++   /* created on first use, protected by vkr_device::linear_target_mutex */
++   bool failed;
++   VkImage shadow;
++   VkDeviceMemory shadow_memory;
++};
++
+ struct vkr_image {
+    struct vkr_object base;
++
++   struct vkr_linear_target *linear;
+ };
+ VKR_DEFINE_OBJECT_CAST(image, VK_OBJECT_TYPE_IMAGE, VkImage)
+ 
+ struct vkr_image_view {
+    struct vkr_object base;
++
++   struct vkr_linear_target *linear;
++   VkFormat format;
++   VkImageView shadow_view; /* protected by vkr_device::linear_target_mutex */
+ };
+ VKR_DEFINE_OBJECT_CAST(image_view, VK_OBJECT_TYPE_IMAGE_VIEW, VkImageView)
+ 
+@@ -30,6 +60,18 @@ VKR_DEFINE_OBJECT_CAST(sampler_ycbcr_conversion,
+                        VK_OBJECT_TYPE_SAMPLER_YCBCR_CONVERSION,
+                        VkSamplerYcbcrConversion)
+ 
++void
++vkr_image_release(struct vkr_device *dev, struct vkr_image *img, bool destroy_vk);
++
++void
++vkr_image_view_release(struct vkr_device *dev,
++                       struct vkr_image_view *view,
++                       bool destroy_vk);
++
++/* Returns the shadow's view matching the view of a linear target, or VK_NULL_HANDLE. */
++VkImageView
++vkr_image_view_get_shadow(struct vkr_device *dev, struct vkr_image_view *view);
++
+ void
+ vkr_context_init_image_dispatch(struct vkr_context *ctx);
+ 

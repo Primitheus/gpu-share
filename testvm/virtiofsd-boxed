@@ -1,0 +1,18 @@
+#!/usr/bin/python3 -I
+# File server for the VM's game folders, run by libvirt. Only the shares in local.json are visible to it, read-write.
+import json, os, re, sys
+R = '/usr/lib/virtiofsd'
+L = json.load(open(os.path.dirname(os.path.realpath(__file__)) + '/local.json'))
+SHARES, MOUNT = L['shares'], L['shares_mount']
+a = sys.argv[1:]
+if '--print-capabilities' in a or '--version' in a:
+    os.execv(R, [R] + a)
+fd = re.search(r'--fd[= ](\d+)', ' '.join(a))
+if not fd or not os.path.ismount(MOUNT):
+    sys.exit(f'virtiofsd-boxed: no --fd from libvirt, or {MOUNT} is not mounted')
+b = ['/usr/bin/bwrap', '--unshare-all', '--die-with-parent', '--new-session', '--clearenv',
+     '--ro-bind', '/usr', '/usr', '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib', '/lib64',
+     '--ro-bind', '/etc/ld.so.cache', '/etc/ld.so.cache', '--proc', '/proc', '--dev', '/dev', '--dir', '/share']
+for n, p in SHARES.items():
+    b += ['--bind', p, '/share/' + n]
+os.execv(b[0], b + ['--', R, '--fd=' + fd[1], '--shared-dir', '/share', '--sandbox', 'none', '--cache', 'auto'])

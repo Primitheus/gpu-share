@@ -28,7 +28,22 @@ the GPU was 77% busy before and 91% after.
 
 Moving the shared images to video memory does not help: the CPU still reads them, which is far slower from there.
 
+## Turn on descriptor_heap for Direct3D 12
+
+Set this environment variable in the guest, for one game or for the whole system:
+
+```
+VKD3D_CONFIG=descriptor_heap
+```
+
+By default, every descriptor update is a separate message to the host, sent under one lock. In Cyberpunk 2077, eight worker
+threads spent about 30% of the game's CPU time queueing for it. With `VK_EXT_descriptor_heap`, most updates are plain memory
+writes. The first launch afterwards rebuilds the game's shaders.
+
 ## Notes
+
+- DLSS does not work in the guest. Cyberpunk 2077 crashes at start until `sl.dlss*.dll` and `nvngx_dlss*.dll` are removed from
+  its `bin/x64` folder.
 
 - The host kernel and NVIDIA driver are still shared with the guest, so this is not strong isolation.
 - The disk is an overlay: never start the base VM while the overlay is in use.

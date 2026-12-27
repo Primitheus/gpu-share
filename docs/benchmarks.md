@@ -40,6 +40,17 @@ The Witcher 3 1.31, Direct3D 11, 1440p, one saved outdoor view without HairWorks
 
 See [Windows VM](windows-vm.md#use-standard-dxvk-for-direct3d-11) for why DXVK helps.
 
+Cyberpunk 2077 2.51, Direct3D 12, built-in benchmark, 1440p Low with FSR 2, no ray tracing. Warmed up; last row 3 runs, others 2.
+
+| Setup | Min fps | Average fps | Of Linux |
+|---|---|---|---|
+| Linux (Wine, vkd3d-proton) | 68.9 | 87.3 | 100% |
+| Guest, default | 32.7 | 45.4 | 52% |
+| Guest, `descriptor_heap` | 52.8 | 68.1 | 78% |
+
+The first run after a guest restart is up to 25% slower. See [Windows VM](windows-vm.md#turn-on-descriptor_heap-for-direct3d-12)
+for the setting.
+
 Synthetic tests, ms per frame, median of 3 runs:
 
 | Test | Result |

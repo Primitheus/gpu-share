@@ -20,7 +20,9 @@ Milliseconds per frame, lower is better. Linux guest, offscreen 2560x1440, media
 | GPU-heavy | 69.4 | 76.9 | 72.5 |
 | GPU-heavy + CPU readback | 67.7 | 70.5 | 68.3 |
 
-These are synthetic tests, not games. "Patched" is upstream main plus our patches; "stock" is release 1.3.0. Setup, Windows numbers and raw results: [benchmarks](docs/benchmarks.md).
+In a Windows 11 VM, Superposition (Direct3D 11, 1080p Extreme) reaches 50.5 fps against 55.5 on Linux, or 91%.
+
+The table shows synthetic tests, not games. "Patched" is upstream main plus our patches; "stock" is release 1.3.0. Setup, Windows numbers and raw results: [benchmarks](docs/benchmarks.md).
 
 ## Build
 

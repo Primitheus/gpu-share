@@ -18,17 +18,25 @@ upstream's own changes since 1.3.0.
 
 Raw output: [bench/results](../bench/results). Reproduce a VM column with `BENCH=1 bench/vm/run.sh <build | stock> <driver>`.
 
-## Windows 11 guest (2026-12-20)
+## Windows 11 guest (2026-12-27)
 
-Measured before patches 0002 to 0004 and with Resizable BAR off, so not comparable with the table above.
+Same host, all four patches, Venera 0.2.5, 1440p desktop at 120 Hz.
+
+Superposition 1.1, Direct3D 11, 1080p Extreme, average of 2 runs. Linux runs the same Windows program with Wine and DXVK 3.2.1.
+
+| Setup | Min fps | Average fps | Of Linux |
+|---|---|---|---|
+| Linux | 37.5 | 55.5 | 100% |
+| Guest, Venera's Direct3D 11 | 26.8 | 43.4 | 78% |
+| Guest, standard DXVK 3.2.1 | 34.8 | 50.5 | 91% |
+
+The gain comes from how frames are shown; see [Windows VM](windows-vm.md#use-standard-dxvk-for-direct3d-11).
+
+Synthetic tests, ms per frame, median of 3 runs:
 
 | Test | Result |
 |---|---|
-| Vulkan, empty submit + wait | 0.216 ms |
-| Vulkan, 10,000 draws | 0.989 ms |
-| Vulkan, 50,000 draws | 4.716 ms |
-| Vulkan, GPU-heavy | 67.1 ms |
-| Direct3D 11, 10,000 draws with a buffer update each | 7.5 to 14.6 ms (3 runs) |
-
-Superposition, 1080p Medium: 122.2 fps average on Linux (OpenGL). The guest reached 101.9 fps in Direct3D 11, but that
-result is not valid because of an NVIDIA driver bug at that preset ([known issues](known-issues.md)).
+| Vulkan, 10,000 draws | 0.815 |
+| Vulkan, 50,000 draws | 3.674 |
+| Vulkan, GPU-heavy | 68.9 |
+| Direct3D 11, 10,000 draws with a buffer update each | 6.6 |

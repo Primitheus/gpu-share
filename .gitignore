@@ -1,5 +1,6 @@
 # upstream sources and builds
 /virglrenderer-next/
+/virglrenderer-dev/
 /virglrenderer-src/
 /qemu-yttrium/
 # Unigine Superposition (not redistributable) and its logs

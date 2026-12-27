@@ -3,7 +3,9 @@
 # Inside: no home folder, no network, no other processes; only the files listed here.
 import json, os, re, sys
 P = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-T, Q, V = P + '/testvm', P + '/qemu-yttrium', P + '/virglrenderer-next/build-budget'
+T, Q = P + '/testvm', P + '/qemu-yttrium'
+L = json.load(open(T + '/local.json'))
+V = P + '/' + L.get('virglrenderer', 'virglrenderer-next/build-budget')   # the build to test
 H, RUN = os.path.expanduser('~'), f'/run/user/{os.getuid()}'
 args = sys.argv[1:]
 # libvirt's capability probe: no guest, and it must daemonize, which cannot outlive the box
@@ -23,7 +25,7 @@ for f in ('ld.so.cache', 'vulkan', 'glvnd', 'egl', 'drirc'):
     b += ['--ro-bind-try', '/etc/' + f, '/etc/' + f]
 for d in (Q, V):
     b += ['--ro-bind', d, d]
-base = json.load(open(T + '/local.json'))['base_disk']
+base = L['base_disk']
 b += ['--ro-bind', base, base]
 for f in ('venera.iso', 'bench.iso'):
     b += ['--ro-bind-try', f'{T}/{f}', f'{T}/{f}']

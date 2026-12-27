@@ -3,5 +3,6 @@
   "shares_mount": "/path/to/drive",
   "shares": {
     "Games": "/path/to/drive/Games"
-  }
+  },
+  "shares_ro": {}
 }

@@ -1,5 +1,6 @@
 #!/usr/bin/python3 -I
-# File server for the VM's game folders, run by libvirt. Only the shares in local.json are visible to it, read-write.
+# File server for the VM's game folders, run by libvirt. Only the folders in local.json are visible to it:
+# "shares" read-write, "shares_ro" read-only.
 import json, os, re, sys
 R = '/usr/lib/virtiofsd'
 L = json.load(open(os.path.dirname(os.path.realpath(__file__)) + '/local.json'))
@@ -15,4 +16,6 @@ b = ['/usr/bin/bwrap', '--unshare-all', '--die-with-parent', '--new-session', '-
      '--ro-bind', '/etc/ld.so.cache', '/etc/ld.so.cache', '--proc', '/proc', '--dev', '/dev', '--dir', '/share']
 for n, p in SHARES.items():
     b += ['--bind', p, '/share/' + n]
+for n, p in L.get('shares_ro', {}).items():
+    b += ['--ro-bind', p, '/share/' + n]
 os.execv(b[0], b + ['--', R, '--fd=' + fd[1], '--shared-dir', '/share', '--sandbox', 'none', '--cache', 'auto'])
